@@ -1,0 +1,351 @@
+name: Build and Deploy to Kubernetes
+
+# Image:      ${registry}-${name}[-${component}]:${image_tag}
+# Deployment: ${name}[-${component}]-${environment}
+
+on:
+  workflow_call:
+    inputs:
+      # ---- identity ----------------------------------------------------------
+      name:
+        description: "Prefix for image and deployment names (e.g. 'backend', 'frontend')."
+        type: string
+        required: true
+      component:
+        description: "Component name. Suffix on image and deployment names (e.g. 'indexer', 'api'). Empty = no suffix."
+        type: string
+        required: false
+        default: ""
+
+      # ---- build -------------------------------------------------------------
+      platforms:
+        description: "Comma-separated target platforms (e.g. 'linux/amd64,linux/arm64')."
+        type: string
+        required: false
+        default: "linux/amd64"
+      registry:
+        description: "Container registry path. Empty = 'ghcr.io/<repo-name>'."
+        type: string
+        required: false
+        default: ""
+      registry_username:
+        description: "Registry login username. Empty = 'github.actor'. Pair with secret REGISTRY_PASSWORD."
+        type: string
+        required: false
+        default: ""
+      push:
+        description: "Push the built image to the registry."
+        type: boolean
+        required: false
+        default: true
+      cache:
+        description: "Use buildx GHA cache."
+        type: boolean
+        required: false
+        default: false
+      dockerfile:
+        description: "Path to Dockerfile, relative to the repo root."
+        type: string
+        required: true
+      context:
+        description: "Docker build context, relative to the repo root."
+        type: string
+        required: false
+        default: "."
+      build_args:
+        description: "Multiline KEY=VALUE pairs."
+        type: string
+        required: false
+        default: ""
+      image_tag:
+        description: "Override primary image tag. Empty = '<YYYY.MM.DD>_<HH.MM>_<branch>_<sha>' (UTC)."
+        type: string
+        required: false
+        default: ""
+      additional_tags:
+        description: "Multiline list of extra tags (e.g. 'latest')."
+        type: string
+        required: false
+        default: ""
+
+      # ---- deploy ------------------------------------------------------------
+      deploy:
+        description: "Run the kubectl rollout. False = build/push only."
+        type: boolean
+        required: false
+        default: true
+      aws:
+        description: "Configure AWS credentials for EKS."
+        type: boolean
+        required: false
+        default: false
+      kubectl_version:
+        description: "kubectl version (e.g. 'v1.32.0')."
+        type: string
+        required: false
+        default: "v1.32.0"
+      kube_namespace:
+        description: "Kubernetes namespace. Required when deploy=true."
+        type: string
+        required: false
+        default: ""
+      kube_kind:
+        description: "Kubernetes resource kind for the workload (e.g. 'deployment', 'statefulset')."
+        type: string
+        required: false
+        default: "deployment"
+      kube_rollout_timeout:
+        description: "Timeout for `kubectl rollout status` (e.g. '300s', '5m')."
+        type: string
+        required: false
+        default: "300s"
+
+      # ---- environment routing -----------------------------------------------
+      release_branch:
+        description: "Comma-separated branches treated as production (e.g. 'main,master')."
+        type: string
+        required: false
+        default: "main"
+      prod_environment:
+        description: "GitHub Environment used when ref matches release_branch."
+        type: string
+        required: false
+        default: "prod"
+      staging_environment:
+        description: "GitHub Environment used otherwise."
+        type: string
+        required: false
+        default: "stg"
+      environment:
+        description: "Override for the GitHub Environment. Bypasses release_branch routing."
+        type: string
+        required: false
+        default: ""
+
+      # ---- runner ---------------------------------------------------------
+      runs_on:
+        description: "Runner label."
+        type: string
+        required: false
+        default: "ubuntu-latest"
+    secrets:
+      REGISTRY_PASSWORD:     { required: false }
+      AWS_ACCESS_KEY_ID:     { required: false }
+      AWS_SECRET_ACCESS_KEY: { required: false }
+      AWS_REGION:            { required: false }
+      KUBE_CONFIG_DATA:      { required: false }
+
+jobs:
+  build-and-deploy:
+    runs-on: ${{ inputs.runs_on }}
+    environment: ${{ inputs.environment != '' && inputs.environment || (contains(format(',{0},', inputs.release_branch), format(',{0},', github.ref_name)) && inputs.prod_environment || inputs.staging_environment) }}
+    permissions:
+      contents: read
+      packages: write
+      actions: read
+    steps:
+      - name: Validate inputs
+        env:
+          PROD_ENV: ${{ inputs.prod_environment }}
+          STAGING_ENV: ${{ inputs.staging_environment }}
+          PUSH: ${{ inputs.push }}
+          DEPLOY: ${{ inputs.deploy }}
+          NAMESPACE: ${{ inputs.kube_namespace }}
+        run: |
+          set -euo pipefail
+          if [ -z "$PROD_ENV" ] || [ -z "$STAGING_ENV" ]; then
+            echo "::error::prod_environment and staging_environment must be set"
+            exit 1
+          fi
+          if [ "$DEPLOY" = "true" ]; then
+            if [ "$PUSH" != "true" ]; then
+              echo "::error::deploy=true requires push=true"
+              exit 1
+            fi
+            if [ -z "$NAMESPACE" ]; then
+              echo "::error::deploy=true requires kube_namespace to be set"
+              exit 1
+            fi
+          fi
+
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Resolve inputs
+        id: inputs
+        env:
+          INPUT_NAME: ${{ inputs.name }}
+          INPUT_COMPONENT: ${{ inputs.component }}
+          INPUT_ENV: ${{ inputs.environment }}
+          INPUT_REGISTRY: ${{ inputs.registry }}
+          INPUT_NAMESPACE: ${{ inputs.kube_namespace }}
+          INPUT_TAG: ${{ inputs.image_tag }}
+          INPUT_ADDITIONAL_TAGS: ${{ inputs.additional_tags }}
+          INPUT_RELEASE_BRANCHES: ${{ inputs.release_branch }}
+          INPUT_PROD_ENV: ${{ inputs.prod_environment }}
+          INPUT_STAGING_ENV: ${{ inputs.staging_environment }}
+          INPUT_REPO: ${{ github.repository }}
+          INPUT_REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+
+          sanitize_tag() {
+            printf '%s' "$1" | tr -c '[:alnum:]_.-' '-' | tr -s '-'
+          }
+
+          if [ -n "$INPUT_TAG" ]; then
+            tag=$(sanitize_tag "$INPUT_TAG")
+          else
+            ts=$(date -u +'%Y.%m.%d_%H.%M')
+            sha=$(git rev-parse --short HEAD)
+            branch_safe=$(sanitize_tag "$INPUT_REF_NAME")
+            tag="${ts}_${branch_safe}_${sha}"
+          fi
+
+          envn="$INPUT_ENV"
+          if [ -z "$envn" ]; then
+            is_prod=false
+            IFS=',' read -ra _branches <<< "$INPUT_RELEASE_BRANCHES"
+            for b in "${_branches[@]}"; do
+              b="${b//[[:space:]]/}"
+              [ -z "$b" ] && continue
+              if [ "$INPUT_REF_NAME" = "$b" ]; then is_prod=true; break; fi
+            done
+            if $is_prod; then envn="$INPUT_PROD_ENV"; else envn="$INPUT_STAGING_ENV"; fi
+          fi
+
+          registry="$INPUT_REGISTRY"
+          if [ -z "$registry" ]; then
+            registry="ghcr.io/$(echo "$INPUT_REPO" | tr '[:upper:]' '[:lower:]')"
+          fi
+
+          if [ -z "$INPUT_COMPONENT" ] || [ "$INPUT_COMPONENT" = "$INPUT_NAME" ]; then
+            suffix=""
+          else
+            suffix="-$INPUT_COMPONENT"
+          fi
+
+          image_base="${registry}-${INPUT_NAME}${suffix}"
+          image_name="${image_base}:${tag}"
+          deploy_name="${INPUT_NAME}${suffix}-${envn}"
+
+          {
+            echo "tags<<__EOF__"
+            echo "$image_name"
+            if [ -n "$INPUT_ADDITIONAL_TAGS" ]; then
+              while IFS= read -r t; do
+                t=$(sanitize_tag "$t")
+                [ -n "$t" ] && echo "${image_base}:${t}"
+              done <<< "$INPUT_ADDITIONAL_TAGS"
+            fi
+            echo "__EOF__"
+          } >> "$GITHUB_OUTPUT"
+
+          {
+            echo "image_name=$image_name"
+            echo "deploy_name=$deploy_name"
+            echo "registry=$registry"
+            echo "environment=$envn"
+            echo "tag=$tag"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "image:  $image_name"
+          echo "deploy: $deploy_name (ns=$INPUT_NAMESPACE, env=$envn)"
+
+          {
+            echo "## Build & Deploy"
+            echo ""
+            echo "| Field | Value |"
+            echo "| --- | --- |"
+            echo "| Environment | \`$envn\` |"
+            echo "| Namespace | \`$INPUT_NAMESPACE\` |"
+            echo "| Deployment | \`$deploy_name\` |"
+            echo "| Image | \`$image_name\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Set up QEMU
+        if: inputs.platforms != 'linux/amd64'
+        uses: docker/setup-qemu-action@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to container registry
+        if: inputs.push
+        uses: docker/login-action@v4
+        with:
+          registry: ${{ steps.inputs.outputs.registry }}
+          username: ${{ inputs.registry_username != '' && inputs.registry_username || github.actor }}
+          password: ${{ secrets.REGISTRY_PASSWORD || secrets.GITHUB_TOKEN }}
+
+      - name: Build and push image
+        uses: docker/build-push-action@v7
+        with:
+          platforms: ${{ inputs.platforms }}
+          push: ${{ inputs.push }}
+          cache-from: ${{ inputs.cache && 'type=gha' || '' }}
+          cache-to: ${{ inputs.cache && 'type=gha,mode=max' || '' }}
+          file: ${{ inputs.dockerfile }}
+          context: ${{ inputs.context }}
+          build-args: ${{ inputs.build_args }}
+          tags: ${{ steps.inputs.outputs.tags }}
+
+      - name: Setup kubectl
+        if: inputs.deploy
+        env:
+          KUBECTL_VERSION: ${{ inputs.kubectl_version }}
+          KUBE_CONFIG_DATA: ${{ secrets.KUBE_CONFIG_DATA }}
+        run: |
+          set -euo pipefail
+          if [ -z "$KUBE_CONFIG_DATA" ]; then
+            echo "::error::KUBE_CONFIG_DATA secret is required when deploy=true"
+            exit 1
+          fi
+          KUBECTL_VERSION="v${KUBECTL_VERSION#v}"
+          curl -fsSLO "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl"
+          chmod +x kubectl
+          sudo mv kubectl /usr/local/bin/
+          mkdir -p "$HOME/.kube"
+          echo "$KUBE_CONFIG_DATA" | base64 -d > "$HOME/.kube/config"
+          echo "KUBECONFIG=$HOME/.kube/config" >> "$GITHUB_ENV"
+
+      - name: Configure AWS credentials
+        if: inputs.deploy && inputs.aws
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ secrets.AWS_REGION }}
+
+      - name: Deploy
+        if: inputs.deploy
+        env:
+          NAMESPACE: ${{ inputs.kube_namespace }}
+          DEPLOY_TYPE: ${{ inputs.kube_kind }}
+          DEPLOY_NAME: ${{ steps.inputs.outputs.deploy_name }}
+          IMAGE_NAME: ${{ steps.inputs.outputs.image_name }}
+        run: |
+          set -euo pipefail
+          echo "Updating: $DEPLOY_NAME"
+
+          containers=$(kubectl get "$DEPLOY_TYPE/$DEPLOY_NAME" -n "$NAMESPACE" \
+            -o jsonpath="{.spec.template.spec.containers[*].name}")
+          init_containers=$(kubectl get "$DEPLOY_TYPE/$DEPLOY_NAME" -n "$NAMESPACE" \
+            -o jsonpath="{.spec.template.spec.initContainers[*].name}")
+
+          for container in $containers $init_containers; do
+            echo "Setting image for container: $container"
+            kubectl set image "$DEPLOY_TYPE/$DEPLOY_NAME" \
+              "$container=$IMAGE_NAME" -n "$NAMESPACE"
+          done
+
+      - name: Wait for deploy
+        if: inputs.deploy
+        env:
+          NAMESPACE: ${{ inputs.kube_namespace }}
+          DEPLOY_TYPE: ${{ inputs.kube_kind }}
+          DEPLOY_NAME: ${{ steps.inputs.outputs.deploy_name }}
+          TIMEOUT: ${{ inputs.kube_rollout_timeout }}
+        run: |
+          echo "Checking: $DEPLOY_NAME"
+          kubectl rollout status "$DEPLOY_TYPE/$DEPLOY_NAME" --timeout="$TIMEOUT" -n "$NAMESPACE"
